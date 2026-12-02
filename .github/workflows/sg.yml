@@ -83,21 +83,46 @@ jobs:
               except Exception:
                   return ''
 
+          ERRS = []
+          def deref(pp):
+              for nm in ('deref', 'get_obj'):
+                  f = getattr(pp, nm, None)
+                  if f:
+                      try:
+                          r = f()
+                          if r is not None:
+                              return r
+                      except Exception as e:
+                          if len(ERRS) < 5:
+                              ERRS.append('%s: %r' % (nm, e))
+              return None
+
+          def read_obj(o):
+              try:
+                  return o.read()
+              except Exception as e:
+                  if len(ERRS) < 5:
+                      ERRS.append('read: %r' % (e,))
+                  return None
+
           def comp_list(go):
               res = []
-              for c in go.m_Components:
+              comps = getattr(go, 'm_Components', None)
+              if comps is None:
+                  comps = getattr(go, 'm_Component', [])
+              for c in comps:
                   pp = getattr(c, 'component', c)
-                  try:
-                      o = pp.get_obj()
-                      res.append((o.type.name, o))
-                  except Exception:
-                      res.append(('?', None))
+                  o = deref(pp)
+                  res.append((o.type.name if o is not None else '?', o))
               return res
 
           def script_name(o):
               try:
-                  mb = o.read()
-                  return mb.m_Script.read().m_ClassName
+                  mb = read_obj(o)
+                  sp = getattr(mb, 'm_Script', None)
+                  so = deref(sp) if sp is not None else None
+                  s = read_obj(so) if so is not None else None
+                  return getattr(s, 'm_ClassName', None) or 'MonoBehaviour'
               except Exception:
                   return 'MonoBehaviour'
 
@@ -106,7 +131,7 @@ jobs:
               if budget[0] <= 0 or depth > 8:
                   return
               budget[0] -= 1
-              go = go_obj.read()
+              go = read_obj(go_obj)
               comps = comp_list(go)
               kinds = []
               tr = None
@@ -121,13 +146,17 @@ jobs:
               log('%s- %s  [active=%s] pathID=%s  {%s}' % (prefix, go.m_Name, act, go_obj.path_id, ', '.join(kinds)))
               if tr is None:
                   return
-              t = tr.read()
+              t = read_obj(tr)
+              if t is None:
+                  return
               for ch in t.m_Children:
-                  try:
-                      cgo = ch.read().m_GameObject.get_obj()
-                      tree(cgo, depth + 1, prefix + '    ')
-                  except Exception as e:
-                      log('%s    (enfant illisible : %s)' % (prefix, e))
+                  cto = deref(ch)
+                  ct = read_obj(cto) if cto is not None else None
+                  cgo = deref(ct.m_GameObject) if ct is not None else None
+                  if cgo is None:
+                      log('%s    (enfant illisible)' % prefix)
+                      continue
+                  tree(cgo, depth + 1, prefix + '    ')
 
           def dump_mb(o):
               try:
@@ -145,6 +174,7 @@ jobs:
           for dp, dn, fn in os.walk(root):
               for f in fn:
                   files.append(os.path.join(dp, f))
+          log('UnityPy ' + str(getattr(UnityPy, '__version__', '?')))
           log('fichiers analyses : %d' % len(files))
           found = 0
           for path in sorted(files):
@@ -172,7 +202,7 @@ jobs:
                           log('script : ' + script_name(obj))
                           dump_mb(obj)
                       else:
-                          go = obj.read()
+                          go = read_obj(obj)
                           for tname, o in comp_list(go):
                               if tname == 'MonoBehaviour' and o is not None:
                                   log('composant MonoBehaviour : ' + script_name(o))
@@ -184,6 +214,8 @@ jobs:
                       log('ERREUR de lecture : %r' % e)
           log('')
           log('objets trouves : %d sur %d noms cherches' % (found, len(TARGETS)))
+          for e in ERRS:
+              log('erreur API : ' + e)
           open('scan.txt', 'w', encoding='utf-8').write('\n'.join(out) + '\n')
           print('\n'.join(out[:150]))
           if found == 0:
