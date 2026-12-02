@@ -1,0 +1,198 @@
+name: Scan routes (training map - lire les donnees du jeu)
+on:
+  workflow_dispatch:
+    inputs:
+      ipa_url:
+        description: "Lien direct de l'IPA (laisser vide si tu utilises release_tag)"
+        required: false
+        default: ""
+      release_tag:
+        description: "Tag d'une Release de ce depot qui contient l'IPA (marche meme en prive)"
+        required: false
+        default: ""
+permissions:
+  contents: read
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Recuperer l'IPA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_URL: ${{ inputs.ipa_url }}
+          REL_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ -n "$REL_TAG" ]; then
+            gh release download "$REL_TAG" --repo "${{ github.repository }}" --pattern '*.ipa' --output game.ipa
+          elif [ -n "$IPA_URL" ]; then
+            URL="$IPA_URL"
+            case "$URL" in
+              *dropbox.com*) URL=$(echo "$URL" | sed -E 's/[?&]dl=0//; s/[?&]raw=1//'); case "$URL" in *\?*) URL="$URL&dl=1";; *) URL="$URL?dl=1";; esac ;;
+              *mediafire.com/file*|*mediafire.com/view*)
+                curl -sL -A "Mozilla/5.0" "$URL" -o page.html
+                D=$(grep -oE 'https://download[0-9]*\.mediafire\.com/[^"]+' page.html | head -1)
+                [ -z "$D" ] && D=$(grep -oE 'aria-label="Download file"[^>]*href="[^"]+"|href="[^"]+"[^>]*aria-label="Download file"' page.html | grep -oE 'https://[^"]+' | head -1)
+                if [ -z "$D" ]; then echo "Lien MediaFire non resolu : utilise un lien direct (Release GitHub ou Dropbox)"; exit 1; fi
+                URL="$D" ;;
+            esac
+            echo "Telechargement depuis : ${URL%%\?*}"
+            curl -L --fail -A "Mozilla/5.0" -o game.ipa "$URL"
+          elif [ -f game.ipa ]; then
+            echo "game.ipa trouve dans le depot"
+          else
+            echo "Aucun IPA : renseigne ipa_url ou release_tag"; exit 1
+          fi
+          ls -la game.ipa
+          if [ "$(head -c 2 game.ipa)" != "PK" ]; then
+            echo "ERREUR : le fichier telecharge n'est pas un IPA (ce n'est pas un zip). Debut du fichier :"
+            head -c 300 game.ipa; echo
+            echo "=> Ton lien n'est pas un lien direct. Utilise une Release GitHub ou un lien Dropbox."
+            exit 1
+          fi
+
+      - name: Lire les donnees (UnityPy)
+        run: |
+          pip install UnityPy
+          cat > scan.py <<'PYEOF'
+          import UnityPy, zipfile, os, re, sys, json
+
+          TARGETS = ['DefaultRoute', 'route_section_group_default_special', 'routeSection_default_bonus_long', 'routeChunk_default_bonus_long']
+          out = []
+          def log(s=''):
+              out.append(str(s))
+
+          z = zipfile.ZipFile('game.ipa')
+          plist = [n for n in z.namelist() if re.match(r'Payload/[^/]+\.app/Info\.plist$', n)][0]
+          base = plist[:-len('Info.plist')]
+          names = [n for n in z.namelist() if n.startswith(base + 'Data/') and not n.endswith('/')]
+          print(len(names), 'fichiers dans Data/')
+          for n in names:
+              z.extract(n, 'ipa')
+          root = os.path.join('ipa', base, 'Data')
+
+          def obj_name(obj):
+              try:
+                  n = obj.peek_name()
+                  if n:
+                      return n
+              except Exception:
+                  pass
+              try:
+                  return getattr(obj.read(), 'm_Name', '') or ''
+              except Exception:
+                  return ''
+
+          def comp_list(go):
+              res = []
+              for c in go.m_Components:
+                  pp = getattr(c, 'component', c)
+                  try:
+                      o = pp.get_obj()
+                      res.append((o.type.name, o))
+                  except Exception:
+                      res.append(('?', None))
+              return res
+
+          def script_name(o):
+              try:
+                  mb = o.read()
+                  return mb.m_Script.read().m_ClassName
+              except Exception:
+                  return 'MonoBehaviour'
+
+          budget = [700]
+          def tree(go_obj, depth, prefix=''):
+              if budget[0] <= 0 or depth > 8:
+                  return
+              budget[0] -= 1
+              go = go_obj.read()
+              comps = comp_list(go)
+              kinds = []
+              tr = None
+              for tname, o in comps:
+                  if tname == 'MonoBehaviour' and o is not None:
+                      kinds.append(script_name(o))
+                  elif tname in ('Transform', 'RectTransform'):
+                      tr = o
+                  else:
+                      kinds.append(tname)
+              act = getattr(go, 'm_IsActive', '?')
+              log('%s- %s  [active=%s] pathID=%s  {%s}' % (prefix, go.m_Name, act, go_obj.path_id, ', '.join(kinds)))
+              if tr is None:
+                  return
+              t = tr.read()
+              for ch in t.m_Children:
+                  try:
+                      cgo = ch.read().m_GameObject.get_obj()
+                      tree(cgo, depth + 1, prefix + '    ')
+                  except Exception as e:
+                      log('%s    (enfant illisible : %s)' % (prefix, e))
+
+          def dump_mb(o):
+              try:
+                  tt = o.read_typetree()
+                  if tt:
+                      log(json.dumps(tt, default=str, ensure_ascii=False)[:8000])
+                      return
+              except Exception as e:
+                  log('(pas de typetree : %s)' % e)
+              raw = o.get_raw_data()
+              log('octets bruts : %d' % len(raw))
+              log(raw[:2000].hex())
+
+          files = []
+          for dp, dn, fn in os.walk(root):
+              for f in fn:
+                  files.append(os.path.join(dp, f))
+          log('fichiers analyses : %d' % len(files))
+          found = 0
+          for path in sorted(files):
+              try:
+                  env = UnityPy.load(path)
+                  objs = list(env.objects)
+              except Exception:
+                  continue
+              hits = []
+              for obj in objs:
+                  if obj.type.name in ('GameObject', 'MonoBehaviour'):
+                      n = obj_name(obj)
+                      if n in TARGETS:
+                          hits.append((n, obj))
+              if not hits:
+                  continue
+              log('')
+              log('######## ' + os.path.relpath(path, root) + '  (%d objets)' % len(objs))
+              for n, obj in hits:
+                  found += 1
+                  log('')
+                  log('==== %s  type=%s  pathID=%s' % (n, obj.type.name, obj.path_id))
+                  try:
+                      if obj.type.name == 'MonoBehaviour':
+                          log('script : ' + script_name(obj))
+                          dump_mb(obj)
+                      else:
+                          go = obj.read()
+                          for tname, o in comp_list(go):
+                              if tname == 'MonoBehaviour' and o is not None:
+                                  log('composant MonoBehaviour : ' + script_name(o))
+                                  dump_mb(o)
+                          log('hierarchie :')
+                          budget[0] = 700
+                          tree(obj, 0)
+                  except Exception as e:
+                      log('ERREUR de lecture : %r' % e)
+          log('')
+          log('objets trouves : %d sur %d noms cherches' % (found, len(TARGETS)))
+          open('scan.txt', 'w', encoding='utf-8').write('\n'.join(out) + '\n')
+          print('\n'.join(out[:150]))
+          if found == 0:
+              sys.exit('Aucun des 4 objets trouves dans Data/ : ils sont peut-etre dans un autre dossier ou un bundle telecharge.')
+          PYEOF
+          python3 scan.py
+
+      - uses: actions/upload-artifact@v5
+        if: ${{ always() }}
+        with:
+          name: scan-routes
+          path: scan.txt
