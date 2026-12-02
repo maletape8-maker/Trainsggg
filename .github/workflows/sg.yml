@@ -55,7 +55,8 @@ jobs:
           pip install UnityPy
           cat > scan.py <<'PYEOF'
           import UnityPy, zipfile, os, re, sys, json
-          TARGETS = ['DefaultRoute', 'route_section_group_default_special', 'route_section_group_default_expert', 'routeSection_default_bonus_short', 'routeSection_default_bonus_long', 'route_section_default_short_1_track', 'routeSection_default_short_1_track', 'routeChunk_default_bonus_long', 'routeChunk_default_bonus_short', 'routeChunk_default_short_1_track', 'routeChunk_default_short_train_tops_moving_combined']
+          SUBSTR = ['setting', 'option', 'music', 'sound', 'sfx']
+          HITS = [0]
           out = []
           def log(s=''):
               out.append(str(s))
@@ -117,9 +118,9 @@ jobs:
                   return getattr(s, 'm_ClassName', None) or 'MonoBehaviour'
               except Exception:
                   return 'MonoBehaviour'
-          budget = [700]
+          budget = [250]
           def tree(go_obj, depth, prefix=''):
-              if budget[0] <= 0 or depth > 8:
+              if budget[0] <= 0 or depth > 6:
                   return
               budget[0] -= 1
               go = read_obj(go_obj)
@@ -176,7 +177,8 @@ jobs:
               for obj in objs:
                   if obj.type.name in ('GameObject', 'MonoBehaviour'):
                       n = obj_name(obj)
-                      if n in TARGETS:
+                      if obj.type.name == 'GameObject' and n and HITS[0] < 40 and any(s in n.lower() for s in SUBSTR):
+                          HITS[0] += 1
                           hits.append((n, obj))
               if not hits:
                   continue
@@ -197,12 +199,12 @@ jobs:
                                   log('composant MonoBehaviour : ' + script_name(o))
                                   dump_mb(o)
                           log('hierarchie :')
-                          budget[0] = 700
+                          budget[0] = 250
                           tree(obj, 0)
                   except Exception as e:
                       log('ERREUR de lecture : %r' % e)
           log('')
-          log('objets trouves : %d sur %d noms cherches' % (found, len(TARGETS)))
+          log('objets trouves : %d (noms contenant %d mots-cles)' % (found, len(SUBSTR)))
           for e in ERRS:
               log('erreur API : ' + e)
           open('scan.txt', 'w', encoding='utf-8').write('\n'.join(out) + '\n')
